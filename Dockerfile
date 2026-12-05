@@ -1,21 +1,17 @@
-FROM node:lts-buster
 
-RUN apt-get update && \
-  apt-get install -y \
-  ffmpeg \
-  imagemagick \
-  webp && \
-  apt-get upgrade -y && \
-  rm -rf /var/lib/apt/lists/*
-  
-WORKDIR /usr/src/app
+FROM node:20-bookworm-slim
 
-COPY package.json .
+WORKDIR /app
 
-RUN npm install && npm install -g qrcode-terminal pm2
+ENV NODE_ENV=production
+ENV PORT=8000
+
+COPY package*.json ./
+
+RUN npm install --omit=dev
 
 COPY . .
 
-EXPOSE 5000
+EXPOSE 8000
 
 CMD ["npm", "start"]
