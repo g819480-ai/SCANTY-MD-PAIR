@@ -2,6 +2,7 @@
 'use strict';
 
 const { MongoClient } = require('mongodb');
+const crypto = require('crypto');
 
 async function useMongoAuthState() {
     const {
@@ -14,7 +15,8 @@ async function useMongoAuthState() {
     if (!uri) throw new Error('MONGO_URI is missing');
 
     const dbName = process.env.MONGO_DB_NAME || 'scanty_md_bot';
-    const sessionId = process.env.MONGO_SESSION_ID || 'scanty-md-bot-v2';
+    const targetSessionId = process.env.MONGO_SESSION_ID || 'scanty-md-bot-v2';
+    const stagingId = `${targetSessionId}-pending-${crypto.randomUUID()}`;
 
     const client = new MongoClient(uri, {
         maxPoolSize: 10,
@@ -39,13 +41,9 @@ async function useMongoAuthState() {
     const deserialize = value =>
         JSON.parse(value, BufferJSON.reviver);
 
-    const saved = await authCollection.findOne({ _id: sessionId });
-
-    const creds = saved?.creds
-        ? deserialize(saved.creds)
-        : initAuthCreds();
-
+    const creds = initAuthCreds();
     let writeQueue = Promise.resolve();
+    let promoted = false;
 
     function queueWrite(operation) {
         const task = writeQueue.then(operation);
@@ -60,7 +58,7 @@ async function useMongoAuthState() {
             if (!ids?.length) return {};
 
             const docs = await keysCollection.find({
-                sessionId,
+                sessionId: stagingId,
                 type,
                 keyId: { $in: ids }
             }).toArray();
@@ -94,14 +92,14 @@ async function useMongoAuthState() {
                     if (value) {
                         operations.push({
                             updateOne: {
-                                filter: { sessionId, type, keyId },
+                                filter: { sessionId: stagingId, type, keyId },
                                 update: {
                                     $set: {
                                         value: serialize(value),
                                         updatedAt: new Date()
                                     },
                                     $setOnInsert: {
-                                        sessionId,
+                                        sessionId: stagingId,
                                         type,
                                         keyId,
                                         createdAt: new Date()
@@ -113,7 +111,7 @@ async function useMongoAuthState() {
                     } else {
                         operations.push({
                             deleteOne: {
-                                filter: { sessionId, type, keyId }
+                                filter: { sessionId: stagingId, type, keyId }
                             }
                         });
                     }
@@ -131,7 +129,7 @@ async function useMongoAuthState() {
     async function saveCreds() {
         return queueWrite(() =>
             authCollection.updateOne(
-                { _id: sessionId },
+                { _id: stagingId },
                 {
                     $set: {
                         creds: serialize(creds),
@@ -152,10 +150,87 @@ async function useMongoAuthState() {
         await writeQueue;
     }
 
+    async function promote() {
+        if (promoted) return;
+
+        await flush();
+
+        if (!creds.registered) {
+            throw new Error('WhatsApp credentials are not registered yet.');
+        }
+
+        const pendingKeys = await keysCollection.find({
+            sessionId: stagingId
+        }).toArray();
+
+        const sessionDocument = await authCollection.findOne({
+            _id: stagingId
+        });
+
+        if (!sessionDocument?.creds) {
+            throw new Error('Temporary WhatsApp credentials were not saved.');
+        }
+
+        // Replace the destination keys only after successful pairing.
+        await keysCollection.deleteMany({
+            sessionId: targetSessionId
+        });
+
+        if (pendingKeys.length) {
+            await keysCollection.insertMany(
+                pendingKeys.map(({ _id, ...doc }) => ({
+                    ...doc,
+                    sessionId: targetSessionId
+                }))
+            );
+        }
+
+        await authCollection.updateOne(
+            { _id: targetSessionId },
+            {
+                $set: {
+                    creds: sessionDocument.creds,
+                    updatedAt: new Date()
+                },
+                $setOnInsert: {
+                    createdAt: new Date()
+                }
+            },
+            { upsert: true }
+        );
+
+        await keysCollection.deleteMany({
+            sessionId: stagingId
+        });
+
+        await authCollection.deleteOne({
+            _id: stagingId
+        });
+
+        promoted = true;
+        console.log('SCANTY MD BOT MongoDB session replaced successfully');
+    }
+
+    async function discard() {
+        if (promoted) return;
+
+        await flush();
+
+        await keysCollection.deleteMany({
+            sessionId: stagingId
+        });
+
+        await authCollection.deleteOne({
+            _id: stagingId
+        });
+    }
+
     return {
         state: { creds, keys },
         saveCreds,
         flush,
+        promote,
+        discard,
         close: async () => {
             await flush();
             await client.close();
