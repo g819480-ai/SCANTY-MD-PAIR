@@ -21,19 +21,14 @@ async function createSession() {
     active = true;
 
     let auth;
+    let socket;
 
     try {
         auth = await useMongoAuthState();
 
-        if (auth.state.creds.registered) {
-            throw new Error(
-                'The configured MongoDB session is already registered. Stop before replacing it.'
-            );
-        }
-
         const logger = pino({ level: 'silent' });
 
-        const socket = makeWASocket({
+        socket = makeWASocket({
             auth: {
                 creds: auth.state.creds,
                 keys: makeCacheableSignalKeyStore(
@@ -57,14 +52,14 @@ async function createSession() {
 
             try {
                 await delay(3000);
-                await auth.flush();
+                await auth.promote();
 
                 if (socket.user?.id) {
                     await socket.sendMessage(socket.user.id, {
                         text:
                             '*SCANTY MD BOT connected successfully.*\n\n' +
-                            'Your WhatsApp authentication has been saved directly to MongoDB.\n\n' +
-                            'Restart SCANTY MD BOT to load this session.'
+                            'Your new WhatsApp authentication has been saved to MongoDB.\n\n' +
+                            'Restart SCANTY MD BOT to load the new session.'
                     });
                 }
 
@@ -91,17 +86,12 @@ async function createSession() {
                 console.log('SCANTY MD BOT pairing completed');
                 finish();
             }
-
-            if (update.connection === 'close') {
-                console.log('Pairing socket closed');
-            }
         });
 
         return {
             socket,
             release: async () => {
                 if (finished) return;
-
                 finished = true;
 
                 try {
@@ -109,14 +99,18 @@ async function createSession() {
                 } catch (_) {}
 
                 try {
+                    await auth.discard();
                     await auth.close();
-                } catch (_) {}
+                } catch (error) {
+                    console.error('[PAIR CLEANUP]', error.message);
+                }
 
                 active = false;
             }
         };
     } catch (error) {
         try {
+            await auth?.discard();
             await auth?.close();
         } catch (_) {}
 
