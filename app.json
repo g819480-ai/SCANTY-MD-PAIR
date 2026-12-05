@@ -1,17 +1,32 @@
-{
-    "name": "pair session",
-    "description": "Web Session Generator",
-    "logo": "https://i.imgur.com/teQzVR1.jpeg",
-    "repository": "https://github.com/XdKing2/malvin-pair",
-    "keywords": ["MalvinTech","XdKing2"],
-    "success_url": "/", 
-    "buildpacks": [{ "url": "https://github.com/heroku/heroku-buildpack-nodejs#latest" } ],
-    "env": {      
-      "PORT": {
-        "description": "Port for web app.4000,5000,3000... any!",
-        "value": "5000",
-        "required": false 
-      }
-    }   
 
+{
+  "name": "scanty-md-pair",
+  "description": "SCANTY MD BOT WhatsApp pairing website",
+  "repository": "https://github.com/g819480-ai/SCANTY-MD-PAIR",
+  "keywords": ["SCANTY", "WhatsApp", "Pairing"],
+  "success_url": "/",
+  "buildpacks": [
+    {
+      "url": "https://github.com/heroku/heroku-buildpack-nodejs"
+    }
+  ],
+  "env": {
+    "PORT": {
+      "description": "Application port",
+      "value": "5000",
+      "required": false
+    },
+    "MONGO_URI": {
+      "description": "MongoDB connection string",
+      "required": true
+    },
+    "MONGO_DB_NAME": {
+      "value": "scanty_md_bot",
+      "required": true
+    },
+    "MONGO_SESSION_ID": {
+      "value": "scanty-md-bot-v2",
+      "required": true
+    }
+  }
 }
