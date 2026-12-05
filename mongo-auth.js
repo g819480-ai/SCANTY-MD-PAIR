@@ -1,0 +1,166 @@
+
+'use strict';
+
+const { MongoClient } = require('mongodb');
+
+async function useMongoAuthState() {
+    const {
+        initAuthCreds,
+        BufferJSON,
+        proto
+    } = await import('@whiskeysockets/baileys');
+
+    const uri = process.env.MONGO_URI;
+    if (!uri) throw new Error('MONGO_URI is missing');
+
+    const dbName = process.env.MONGO_DB_NAME || 'scanty_md_bot';
+    const sessionId = process.env.MONGO_SESSION_ID || 'scanty-md-bot-v2';
+
+    const client = new MongoClient(uri, {
+        maxPoolSize: 10,
+        retryWrites: true,
+        retryReads: true
+    });
+
+    await client.connect();
+
+    const db = client.db(dbName);
+    const authCollection = db.collection('whatsapp_auth');
+    const keysCollection = db.collection('whatsapp_auth_keys');
+
+    await keysCollection.createIndex(
+        { sessionId: 1, type: 1, keyId: 1 },
+        { unique: true }
+    );
+
+    const serialize = value =>
+        JSON.stringify(value, BufferJSON.replacer);
+
+    const deserialize = value =>
+        JSON.parse(value, BufferJSON.reviver);
+
+    const saved = await authCollection.findOne({ _id: sessionId });
+
+    const creds = saved?.creds
+        ? deserialize(saved.creds)
+        : initAuthCreds();
+
+    let writeQueue = Promise.resolve();
+
+    function queueWrite(operation) {
+        const task = writeQueue.then(operation);
+        writeQueue = task.catch(error => {
+            console.error('[PAIR MONGO WRITE]', error.message);
+        });
+        return task;
+    }
+
+    const keys = {
+        get: async (type, ids) => {
+            if (!ids?.length) return {};
+
+            const docs = await keysCollection.find({
+                sessionId,
+                type,
+                keyId: { $in: ids }
+            }).toArray();
+
+            const stored = new Map(
+                docs.map(doc => [doc.keyId, doc.value])
+            );
+
+            const result = {};
+
+            for (const id of ids) {
+                let value = stored.has(id)
+                    ? deserialize(stored.get(id))
+                    : undefined;
+
+                if (type === 'app-state-sync-key' && value) {
+                    value = proto.Message.AppStateSyncKeyData.create(value);
+                }
+
+                result[id] = value;
+            }
+
+            return result;
+        },
+
+        set: async data => queueWrite(async () => {
+            const operations = [];
+
+            for (const [type, values] of Object.entries(data || {})) {
+                for (const [keyId, value] of Object.entries(values || {})) {
+                    if (value) {
+                        operations.push({
+                            updateOne: {
+                                filter: { sessionId, type, keyId },
+                                update: {
+                                    $set: {
+                                        value: serialize(value),
+                                        updatedAt: new Date()
+                                    },
+                                    $setOnInsert: {
+                                        sessionId,
+                                        type,
+                                        keyId,
+                                        createdAt: new Date()
+                                    }
+                                },
+                                upsert: true
+                            }
+                        });
+                    } else {
+                        operations.push({
+                            deleteOne: {
+                                filter: { sessionId, type, keyId }
+                            }
+                        });
+                    }
+                }
+            }
+
+            if (operations.length) {
+                await keysCollection.bulkWrite(operations, {
+                    ordered: true
+                });
+            }
+        })
+    };
+
+    async function saveCreds() {
+        return queueWrite(() =>
+            authCollection.updateOne(
+                { _id: sessionId },
+                {
+                    $set: {
+                        creds: serialize(creds),
+                        updatedAt: new Date()
+                    },
+                    $setOnInsert: {
+                        createdAt: new Date()
+                    }
+                },
+                { upsert: true }
+            )
+        );
+    }
+
+    async function flush() {
+        await writeQueue;
+        await saveCreds();
+        await writeQueue;
+    }
+
+    return {
+        state: { creds, keys },
+        saveCreds,
+        flush,
+        close: async () => {
+            await flush();
+            await client.close();
+        }
+    };
+}
+
+module.exports = { useMongoAuthState };
