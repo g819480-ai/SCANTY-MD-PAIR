@@ -52,18 +52,19 @@ async function useMongoAuthState(targetSessionId) {
 
         const creds = initAuthCreds();
 
+        let storageId = stagingId;
         let writeQueue = Promise.resolve();
         let promoted = false;
         let discarded = false;
         let closed = false;
 
         function queueWrite(operation) {
-            if (closed || discarded || promoted) {
+            if (closed || discarded) {
                 return Promise.resolve();
             }
 
             const task = writeQueue.then(() => {
-                if (closed || discarded || promoted) return;
+                if (closed || discarded) return;
                 return operation();
             });
 
@@ -76,12 +77,12 @@ async function useMongoAuthState(targetSessionId) {
 
         const keys = {
             get: async (type, ids) => {
-                if (!ids?.length || closed || discarded || promoted) {
+                if (!ids?.length || closed || discarded) {
                     return {};
                 }
 
                 const docs = await keysCollection.find({
-                    sessionId: stagingId,
+                    sessionId: storageId,
                     type,
                     keyId: { $in: ids }
                 }).toArray();
@@ -108,6 +109,7 @@ async function useMongoAuthState(targetSessionId) {
             },
 
             set: async data => queueWrite(async () => {
+                const currentStorageId = storageId;
                 const operations = [];
 
                 for (const [type, values] of Object.entries(data || {})) {
@@ -116,7 +118,7 @@ async function useMongoAuthState(targetSessionId) {
                             operations.push({
                                 updateOne: {
                                     filter: {
-                                        sessionId: stagingId,
+                                        sessionId: currentStorageId,
                                         type,
                                         keyId
                                     },
@@ -126,7 +128,7 @@ async function useMongoAuthState(targetSessionId) {
                                             updatedAt: new Date()
                                         },
                                         $setOnInsert: {
-                                            sessionId: stagingId,
+                                            sessionId: currentStorageId,
                                             type,
                                             keyId,
                                             createdAt: new Date()
@@ -139,7 +141,7 @@ async function useMongoAuthState(targetSessionId) {
                             operations.push({
                                 deleteOne: {
                                     filter: {
-                                        sessionId: stagingId,
+                                        sessionId: currentStorageId,
                                         type,
                                         keyId
                                     }
@@ -159,9 +161,11 @@ async function useMongoAuthState(targetSessionId) {
         };
 
         async function saveCreds() {
-            return queueWrite(() =>
-                authCollection.updateOne(
-                    { _id: stagingId },
+            return queueWrite(() => {
+                const currentStorageId = storageId;
+
+                return authCollection.updateOne(
+                    { _id: currentStorageId },
                     {
                         $set: {
                             creds: serialize(creds),
@@ -172,12 +176,12 @@ async function useMongoAuthState(targetSessionId) {
                         }
                     },
                     { upsert: true }
-                )
-            );
+                );
+            });
         }
 
         async function flush() {
-            if (closed || discarded || promoted) return;
+            if (closed || discarded) return;
 
             await writeQueue;
             await saveCreds();
@@ -212,7 +216,6 @@ async function useMongoAuthState(targetSessionId) {
             let targetInserted = false;
 
             try {
-                // Never replace an existing customer's session.
                 await authCollection.insertOne({
                     _id: targetSessionId,
                     creds: sessionDocument.creds,
@@ -232,8 +235,6 @@ async function useMongoAuthState(targetSessionId) {
                     );
                 }
 
-                // Remove temporary records only after the new session
-                // and all its encryption keys have been copied.
                 await keysCollection.deleteMany({
                     sessionId: stagingId
                 });
@@ -242,6 +243,8 @@ async function useMongoAuthState(targetSessionId) {
                     _id: stagingId
                 });
 
+                // Continue persisting Baileys updates under the permanent ID.
+                storageId = targetSessionId;
                 promoted = true;
 
                 console.log(
@@ -250,8 +253,6 @@ async function useMongoAuthState(targetSessionId) {
                 );
 
             } catch (error) {
-                // Roll back only the target record created by this attempt.
-                // Never delete a pre-existing customer's session.
                 if (targetInserted) {
                     try {
                         await keysCollection.deleteMany({
@@ -294,8 +295,7 @@ async function useMongoAuthState(targetSessionId) {
 
             if (
                 options.flush !== false &&
-                !discarded &&
-                !promoted
+                !discarded
             ) {
                 await flush();
             }
