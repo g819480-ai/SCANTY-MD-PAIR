@@ -21,7 +21,7 @@
       "required": true
     },
     "MONGO_DB_NAME": {
-      "value": "scanty_md_bot",
+      "value": "SCANTY_MD",
       "required": true
     },
     "MONGO_SESSION_ID": {
