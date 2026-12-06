@@ -2,9 +2,8 @@
 'use strict';
 
 const { MongoClient } = require('mongodb');
-const crypto = require('crypto');
 
-async function useMongoAuthState() {
+async function useMongoAuthState(targetSessionId) {
     const {
         initAuthCreds,
         BufferJSON,
@@ -17,14 +16,15 @@ async function useMongoAuthState() {
         throw new Error('MONGO_URI is missing');
     }
 
-    const dbName =
-        process.env.MONGO_DB_NAME || 'scanty_md_bot';
+    if (
+        typeof targetSessionId !== 'string' ||
+        !/^SCANTY-MD~[A-Za-z0-9_-]{40,}$/.test(targetSessionId)
+    ) {
+        throw new Error('Invalid SCANTY MD Session ID.');
+    }
 
-    const targetSessionId =
-        process.env.MONGO_SESSION_ID || 'scanty-md-bot';
-
-    const stagingId =
-        `${targetSessionId}-pending-${crypto.randomUUID()}`;
+    const dbName = process.env.MONGO_DB_NAME || 'scanty_md_bot';
+    const stagingId = `${targetSessionId}-pending`;
 
     const client = new MongoClient(uri, {
         maxPoolSize: 10,
@@ -34,271 +34,255 @@ async function useMongoAuthState() {
 
     await client.connect();
 
-    const db = client.db(dbName);
-    const authCollection = db.collection('whatsapp_auth');
-    const keysCollection = db.collection('whatsapp_auth_keys');
+    try {
+        const db = client.db(dbName);
+        const authCollection = db.collection('whatsapp_auth');
+        const keysCollection = db.collection('whatsapp_auth_keys');
 
-    await keysCollection.createIndex(
-        { sessionId: 1, type: 1, keyId: 1 },
-        { unique: true }
-    );
+        await keysCollection.createIndex(
+            { sessionId: 1, type: 1, keyId: 1 },
+            { unique: true }
+        );
 
-    const serialize = value =>
-        JSON.stringify(value, BufferJSON.replacer);
+        const serialize = value =>
+            JSON.stringify(value, BufferJSON.replacer);
 
-    const deserialize = value =>
-        JSON.parse(value, BufferJSON.reviver);
+        const deserialize = value =>
+            JSON.parse(value, BufferJSON.reviver);
 
-    const creds = initAuthCreds();
+        const creds = initAuthCreds();
 
-    let writeQueue = Promise.resolve();
-    let promoted = false;
-    let discarded = false;
-    let closed = false;
+        let writeQueue = Promise.resolve();
+        let promoted = false;
+        let discarded = false;
+        let closed = false;
 
-    function queueWrite(operation) {
-        if (closed || discarded || promoted) {
-            return Promise.resolve();
+        function queueWrite(operation) {
+            if (closed || discarded || promoted) {
+                return Promise.resolve();
+            }
+
+            const task = writeQueue.then(() => {
+                if (closed || discarded || promoted) return;
+                return operation();
+            });
+
+            writeQueue = task.catch(error => {
+                console.error('[PAIR MONGO WRITE]', error.message);
+            });
+
+            return task;
         }
 
-        const task = writeQueue.then(() => {
-            if (closed || discarded || promoted) return;
-            return operation();
-        });
-
-        writeQueue = task.catch(error => {
-            console.error('[PAIR MONGO WRITE]', error.message);
-        });
-
-        return task;
-    }
-
-    const keys = {
-        get: async (type, ids) => {
-            if (!ids?.length || closed || discarded || promoted) {
-                return {};
-            }
-
-            const docs = await keysCollection.find({
-                sessionId: stagingId,
-                type,
-                keyId: { $in: ids }
-            }).toArray();
-
-            const stored = new Map(
-                docs.map(doc => [doc.keyId, doc.value])
-            );
-
-            const result = {};
-
-            for (const id of ids) {
-                let value = stored.has(id)
-                    ? deserialize(stored.get(id))
-                    : undefined;
-
-                if (
-                    type === 'app-state-sync-key' &&
-                    value
-                ) {
-                    value =
-                        proto.Message.AppStateSyncKeyData.create(value);
+        const keys = {
+            get: async (type, ids) => {
+                if (!ids?.length || closed || discarded || promoted) {
+                    return {};
                 }
 
-                result[id] = value;
-            }
+                const docs = await keysCollection.find({
+                    sessionId: stagingId,
+                    type,
+                    keyId: { $in: ids }
+                }).toArray();
 
-            return result;
-        },
+                const stored = new Map(
+                    docs.map(doc => [doc.keyId, doc.value])
+                );
 
-        set: async data => queueWrite(async () => {
-            const operations = [];
+                const result = {};
 
-            for (const [type, values] of Object.entries(data || {})) {
-                for (const [keyId, value] of Object.entries(values || {})) {
-                    if (value) {
-                        operations.push({
-                            updateOne: {
-                                filter: {
-                                    sessionId: stagingId,
-                                    type,
-                                    keyId
-                                },
-                                update: {
-                                    $set: {
-                                        value: serialize(value),
-                                        updatedAt: new Date()
-                                    },
-                                    $setOnInsert: {
+                for (const id of ids) {
+                    let value = stored.has(id)
+                        ? deserialize(stored.get(id))
+                        : undefined;
+
+                    if (type === 'app-state-sync-key' && value) {
+                        value = proto.Message.AppStateSyncKeyData.create(value);
+                    }
+
+                    result[id] = value;
+                }
+
+                return result;
+            },
+
+            set: async data => queueWrite(async () => {
+                const operations = [];
+
+                for (const [type, values] of Object.entries(data || {})) {
+                    for (const [keyId, value] of Object.entries(values || {})) {
+                        if (value) {
+                            operations.push({
+                                updateOne: {
+                                    filter: {
                                         sessionId: stagingId,
                                         type,
-                                        keyId,
-                                        createdAt: new Date()
-                                    }
-                                },
-                                upsert: true
-                            }
-                        });
-                    } else {
-                        operations.push({
-                            deleteOne: {
-                                filter: {
-                                    sessionId: stagingId,
-                                    type,
-                                    keyId
+                                        keyId
+                                    },
+                                    update: {
+                                        $set: {
+                                            value: serialize(value),
+                                            updatedAt: new Date()
+                                        },
+                                        $setOnInsert: {
+                                            sessionId: stagingId,
+                                            type,
+                                            keyId,
+                                            createdAt: new Date()
+                                        }
+                                    },
+                                    upsert: true
                                 }
-                            }
-                        });
+                            });
+                        } else {
+                            operations.push({
+                                deleteOne: {
+                                    filter: {
+                                        sessionId: stagingId,
+                                        type,
+                                        keyId
+                                    }
+                                }
+                            });
+                        }
                     }
                 }
-            }
 
-            if (operations.length) {
-                await keysCollection.bulkWrite(
-                    operations,
-                    { ordered: true }
-                );
-            }
-        })
-    };
+                if (operations.length) {
+                    await keysCollection.bulkWrite(
+                        operations,
+                        { ordered: true }
+                    );
+                }
+            })
+        };
 
-    async function saveCreds() {
-        return queueWrite(() =>
-            authCollection.updateOne(
-                { _id: stagingId },
-                {
-                    $set: {
-                        creds: serialize(creds),
-                        updatedAt: new Date()
+        async function saveCreds() {
+            return queueWrite(() =>
+                authCollection.updateOne(
+                    { _id: stagingId },
+                    {
+                        $set: {
+                            creds: serialize(creds),
+                            updatedAt: new Date()
+                        },
+                        $setOnInsert: {
+                            createdAt: new Date()
+                        }
                     },
-                    $setOnInsert: {
-                        createdAt: new Date()
-                    }
-                },
-                { upsert: true }
-            )
-        );
-    }
-
-    async function flush() {
-        if (closed || discarded || promoted) return;
-
-        await writeQueue;
-        await saveCreds();
-        await writeQueue;
-    }
-
-    async function promote() {
-        if (promoted) return;
-
-        if (closed || discarded) {
-            throw new Error('Pairing session is already closed.');
-        }
-
-        await flush();
-
-        if (!creds.registered) {
-            throw new Error(
-                'WhatsApp credentials are not registered yet.'
+                    { upsert: true }
+                )
             );
         }
 
-        const pendingKeys = await keysCollection.find({
-            sessionId: stagingId
-        }).toArray();
+        async function flush() {
+            if (closed || discarded || promoted) return;
 
-        const sessionDocument =
-            await authCollection.findOne({
+            await writeQueue;
+            await saveCreds();
+            await writeQueue;
+        }
+
+        async function promote() {
+            if (promoted) return;
+
+            if (closed || discarded) {
+                throw new Error('Pairing session is already closed.');
+            }
+
+            await flush();
+
+            if (!creds.registered) {
+                throw new Error('WhatsApp credentials are not registered.');
+            }
+
+            const pendingKeys = await keysCollection.find({
+                sessionId: stagingId
+            }).toArray();
+
+            const sessionDocument = await authCollection.findOne({
                 _id: stagingId
             });
 
-        if (!sessionDocument?.creds) {
-            throw new Error(
-                'Temporary WhatsApp credentials were not saved.'
-            );
+            if (!sessionDocument?.creds) {
+                throw new Error('Temporary credentials were not saved.');
+            }
+
+            // Unique IDs are inserted, never used to replace another user's session.
+            await authCollection.insertOne({
+                _id: targetSessionId,
+                creds: sessionDocument.creds,
+                createdAt: new Date(),
+                updatedAt: new Date()
+            });
+
+            if (pendingKeys.length) {
+                await keysCollection.insertMany(
+                    pendingKeys.map(({ _id, ...doc }) => ({
+                        ...doc,
+                        sessionId: targetSessionId
+                    }))
+                );
+            }
+
+            await keysCollection.deleteMany({
+                sessionId: stagingId
+            });
+
+            await authCollection.deleteOne({
+                _id: stagingId
+            });
+
+            promoted = true;
+
+            console.log('[PAIR] Unique session saved:', targetSessionId);
         }
 
-        // Replace the target session only after successful pairing.
-        await keysCollection.deleteMany({
-            sessionId: targetSessionId
-        });
+        async function discard() {
+            if (promoted || discarded) return;
 
-        if (pendingKeys.length) {
-            await keysCollection.insertMany(
-                pendingKeys.map(({ _id, ...doc }) => ({
-                    ...doc,
-                    sessionId: targetSessionId
-                }))
-            );
-        }
-
-        await authCollection.updateOne(
-            { _id: targetSessionId },
-            {
-                $set: {
-                    creds: sessionDocument.creds,
-                    updatedAt: new Date()
-                },
-                $setOnInsert: {
-                    createdAt: new Date()
-                }
-            },
-            { upsert: true }
-        );
-
-        await keysCollection.deleteMany({
-            sessionId: stagingId
-        });
-
-        await authCollection.deleteOne({
-            _id: stagingId
-        });
-
-        promoted = true;
-
-        console.log(
-            'SCANTY MD BOT MongoDB session promoted successfully'
-        );
-    }
-
-    async function discard() {
-        if (promoted || discarded) return;
-
-        await flush();
-
-        await keysCollection.deleteMany({
-            sessionId: stagingId
-        });
-
-        await authCollection.deleteOne({
-            _id: stagingId
-        });
-
-        discarded = true;
-    }
-
-    async function close(options = {}) {
-        if (closed) return;
-
-        if (
-            options.flush !== false &&
-            !discarded &&
-            !promoted
-        ) {
             await flush();
+
+            await keysCollection.deleteMany({
+                sessionId: stagingId
+            });
+
+            await authCollection.deleteOne({
+                _id: stagingId
+            });
+
+            discarded = true;
         }
 
-        closed = true;
-        await client.close();
-    }
+        async function close(options = {}) {
+            if (closed) return;
 
-    return {
-        state: { creds, keys },
-        saveCreds,
-        flush,
-        promote,
-        discard,
-        close
-    };
+            if (
+                options.flush !== false &&
+                !discarded &&
+                !promoted
+            ) {
+                await flush();
+            }
+
+            closed = true;
+            await client.close();
+        }
+
+        return {
+            state: { creds, keys },
+            saveCreds,
+            flush,
+            promote,
+            discard,
+            close
+        };
+
+    } catch (error) {
+        await client.close();
+        throw error;
+    }
 }
 
 module.exports = { useMongoAuthState };
