@@ -183,6 +183,15 @@ async function createSession() {
         session.socket.ev.on(
             'connection.update',
             update => {
+                const disconnectError = update.lastDisconnect?.error;
+
+console.log('[PAIR SOCKET UPDATE]', {
+    connection: update.connection || null,
+    qrReceived: Boolean(update.qr),
+    disconnectMessage: disconnectError?.message || null,
+    disconnectStatusCode:
+        disconnectError?.output?.statusCode || null
+});
                 if (update.qr) {
                     session.latestQR = update.qr;
                     events.emit('qr', update.qr);
