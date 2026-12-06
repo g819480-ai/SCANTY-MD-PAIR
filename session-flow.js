@@ -5,34 +5,91 @@ const pino = require('pino');
 const {
     default: makeWASocket,
     Browsers,
-    makeCacheableSignalKeyStore,
-    delay
+    makeCacheableSignalKeyStore
 } = require('@whiskeysockets/baileys');
 
 const { useMongoAuthState } = require('./mongo-auth');
 
-let active = false;
+let activeSession = null;
+
+const SESSION_TIMEOUT = 3 * 60 * 1000;
 
 async function createSession() {
-    if (active) {
-        throw new Error('Another pairing session is already running.');
+    if (activeSession) {
+        throw new Error(
+            'Another pairing session is already running. Please wait or refresh after it expires.'
+        );
     }
 
-    active = true;
+    const session = {
+        socket: null,
+        auth: null,
+        state: 'starting',
+        timer: null,
+        cleanupPromise: null
+    };
 
-    let auth;
-    let socket;
+    activeSession = session;
+
+    async function cleanup(discard = true) {
+        if (session.cleanupPromise) {
+            return session.cleanupPromise;
+        }
+
+        if (session.state === 'closed') return;
+
+        session.state = 'closing';
+
+        if (session.timer) {
+            clearTimeout(session.timer);
+            session.timer = null;
+        }
+
+        session.cleanupPromise = (async () => {
+            try {
+                if (session.socket) {
+                    try {
+                        session.socket.end(undefined);
+                    } catch (_) {}
+                }
+
+                if (session.auth) {
+                    if (discard) {
+                        await session.auth.discard();
+                        await session.auth.close({ flush: false });
+                    } else {
+                        await session.auth.close();
+                    }
+                }
+            } catch (error) {
+                console.error(
+                    '[PAIR CLEANUP]',
+                    error.message
+                );
+            } finally {
+                session.state = 'closed';
+
+                if (activeSession === session) {
+                    activeSession = null;
+                }
+
+                console.log('SCANTY MD pairing session released');
+            }
+        })();
+
+        return session.cleanupPromise;
+    }
 
     try {
-        auth = await useMongoAuthState();
+        session.auth = await useMongoAuthState();
 
         const logger = pino({ level: 'silent' });
 
-        socket = makeWASocket({
+        session.socket = makeWASocket({
             auth: {
-                creds: auth.state.creds,
+                creds: session.auth.state.creds,
                 keys: makeCacheableSignalKeyStore(
-                    auth.state.keys,
+                    session.auth.state.keys,
                     logger
                 )
             },
@@ -42,79 +99,83 @@ async function createSession() {
             syncFullHistory: false
         });
 
-        socket.ev.on('creds.update', auth.saveCreds);
+        session.socket.ev.on(
+            'creds.update',
+            session.auth.saveCreds
+        );
 
-        let finished = false;
+        session.state = 'waiting';
 
-        async function finish() {
-            if (finished) return;
-            finished = true;
+        session.timer = setTimeout(() => {
+            console.log(
+                'SCANTY MD pairing session expired'
+            );
 
-            try {
-                await delay(3000);
-                await auth.promote();
+            cleanup(true);
+        }, SESSION_TIMEOUT);
 
-                if (socket.user?.id) {
-                    await socket.sendMessage(socket.user.id, {
-                        text:
-                            '*SCANTY MD BOT connected successfully.*\n\n' +
-                            'Your new WhatsApp authentication has been saved to MongoDB.\n\n' +
-                            'Restart SCANTY MD BOT to load the new session.'
-                    });
+        session.timer.unref?.();
+
+        session.socket.ev.on(
+            'connection.update',
+            update => {
+                if (update.connection === 'open') {
+                    if (session.state !== 'waiting') return;
+
+                    session.state = 'connected';
+
+                    console.log(
+                        'SCANTY MD BOT pairing completed'
+                    );
+
+                    (async () => {
+                        try {
+                            await new Promise(resolve =>
+                                setTimeout(resolve, 3000)
+                            );
+
+                            await session.auth.promote();
+
+                            if (session.socket.user?.id) {
+                                await session.socket.sendMessage(
+                                    session.socket.user.id,
+                                    {
+                                        text:
+                                            '*SCANTY MD BOT connected successfully.*\n\n' +
+                                            'Your WhatsApp authentication has been saved to MongoDB.\n\n' +
+                                            'Restart SCANTY MD BOT to load the new session.'
+                                    }
+                                );
+                            }
+
+                            await new Promise(resolve =>
+                                setTimeout(resolve, 1500)
+                            );
+
+                            await cleanup(false);
+                        } catch (error) {
+                            console.error(
+                                '[PAIR FINISH]',
+                                error.message
+                            );
+
+                            await cleanup(true);
+                        }
+                    })();
                 }
-
-                await delay(1500);
-            } catch (error) {
-                console.error('[PAIR FINISH]', error.message);
-            } finally {
-                try {
-                    socket.end(undefined);
-                } catch (_) {}
-
-                try {
-                    await auth.close();
-                } catch (error) {
-                    console.error('[PAIR MONGO CLOSE]', error.message);
-                }
-
-                active = false;
             }
-        }
-
-        socket.ev.on('connection.update', update => {
-            if (update.connection === 'open') {
-                console.log('SCANTY MD BOT pairing completed');
-                finish();
-            }
-        });
+        );
 
         return {
-            socket,
+            socket: session.socket,
+
             release: async () => {
-                if (finished) return;
-                finished = true;
-
-                try {
-                    socket.end(undefined);
-                } catch (_) {}
-
-                try {
-                    await auth.discard();
-                    await auth.close();
-                } catch (error) {
-                    console.error('[PAIR CLEANUP]', error.message);
-                }
-
-                active = false;
+                await cleanup(true);
             }
         };
-    } catch (error) {
-        try {
-            await auth?.discard();
-            await auth?.close();
-        } catch (_) {}
 
-        active = false;
+    } catch (error) {
+        await cleanup(true);
         throw error;
     }
 }
