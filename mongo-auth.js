@@ -21,7 +21,7 @@ async function useMongoAuthState() {
         process.env.MONGO_DB_NAME || 'scanty_md_bot';
 
     const targetSessionId =
-        process.env.MONGO_SESSION_ID || 'scanty-md-bot-v2';
+        process.env.MONGO_SESSION_ID || 'scanty-md-bot';
 
     const stagingId =
         `${targetSessionId}-pending-${crypto.randomUUID()}`;
