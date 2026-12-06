@@ -1,6 +1,7 @@
 
 'use strict';
 
+const crypto = require('node:crypto');
 const pino = require('pino');
 const {
     default: makeWASocket,
@@ -11,8 +12,11 @@ const {
 const { useMongoAuthState } = require('./mongo-auth');
 
 let activeSession = null;
-
 const SESSION_TIMEOUT = 3 * 60 * 1000;
+
+function generateSessionId() {
+    return 'SCANTY-MD~' + crypto.randomBytes(36).toString('base64url');
+}
 
 async function createSession() {
     if (activeSession) {
@@ -20,6 +24,8 @@ async function createSession() {
             'Another pairing session is already running. Please wait or refresh after it expires.'
         );
     }
+
+    const sessionId = generateSessionId();
 
     const session = {
         socket: null,
@@ -32,10 +38,7 @@ async function createSession() {
     activeSession = session;
 
     async function cleanup(discard = true) {
-        if (session.cleanupPromise) {
-            return session.cleanupPromise;
-        }
-
+        if (session.cleanupPromise) return session.cleanupPromise;
         if (session.state === 'closed') return;
 
         session.state = 'closing';
@@ -62,10 +65,7 @@ async function createSession() {
                     }
                 }
             } catch (error) {
-                console.error(
-                    '[PAIR CLEANUP]',
-                    error.message
-                );
+                console.error('[PAIR CLEANUP]', error.message);
             } finally {
                 session.state = 'closed';
 
@@ -81,7 +81,7 @@ async function createSession() {
     }
 
     try {
-        session.auth = await useMongoAuthState();
+        session.auth = await useMongoAuthState(sessionId);
 
         const logger = pino({ level: 'silent' });
 
@@ -107,71 +107,66 @@ async function createSession() {
         session.state = 'waiting';
 
         session.timer = setTimeout(() => {
-            console.log(
-                'SCANTY MD pairing session expired'
-            );
-
+            console.log('SCANTY MD pairing session expired');
             cleanup(true);
         }, SESSION_TIMEOUT);
 
         session.timer.unref?.();
 
-        session.socket.ev.on(
-            'connection.update',
-            update => {
-                if (update.connection === 'open') {
-                    if (session.state !== 'waiting') return;
+        session.socket.ev.on('connection.update', update => {
+            if (
+                update.connection !== 'open' ||
+                session.state !== 'waiting'
+            ) {
+                return;
+            }
 
-                    session.state = 'connected';
+            session.state = 'connected';
 
-                    console.log(
-                        'SCANTY MD BOT pairing completed'
+            console.log('SCANTY MD BOT pairing completed');
+
+            (async () => {
+                try {
+                    await new Promise(resolve =>
+                        setTimeout(resolve, 3000)
                     );
 
-                    (async () => {
-                        try {
-                            await new Promise(resolve =>
-                                setTimeout(resolve, 3000)
-                            );
+                    await session.auth.promote();
 
-                            await session.auth.promote();
+                    const jid = session.socket.user?.id;
 
-                            if (session.socket.user?.id) {
-                                await session.socket.sendMessage(
-                                    session.socket.user.id,
-                                    {
-                                        text:
-                                            '*SCANTY MD BOT connected successfully.*\n\n' +
-                                            'Your WhatsApp authentication has been saved to MongoDB.\n\n' +
-                                            'Restart SCANTY MD BOT to load the new session.'
-                                    }
-                                );
-                            }
+                    if (!jid) {
+                        throw new Error(
+                            'Connected WhatsApp identity is unavailable.'
+                        );
+                    }
 
-                            await new Promise(resolve =>
-                                setTimeout(resolve, 1500)
-                            );
+                    await session.socket.sendMessage(jid, {
+                        text:
+                            '*SCANTY MD BOT — CONNECTION VERIFIED*\n\n' +
+                            'Your WhatsApp account has been linked successfully.\n\n' +
+                            '*Your SCANTY MD Session ID:*\n' +
+                            sessionId +
+                            '\n\nCopy this Session ID and paste it into SCANTY HOST when deploying Mizuki. Keep it private.'
+                    });
 
-                            await cleanup(false);
-                        } catch (error) {
-                            console.error(
-                                '[PAIR FINISH]',
-                                error.message
-                            );
+                    await new Promise(resolve =>
+                        setTimeout(resolve, 1500)
+                    );
 
-                            await cleanup(true);
-                        }
-                    })();
+                    await cleanup(false);
+
+                } catch (error) {
+                    console.error('[PAIR FINISH]', error.message);
+                    await cleanup(true);
                 }
-            }
-        );
+            })();
+        });
 
         return {
             socket: session.socket,
-
-            release: async () => {
-                await cleanup(true);
-            }
+            sessionId,
+            release: async () => cleanup(true)
         };
 
     } catch (error) {
