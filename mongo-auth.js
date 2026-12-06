@@ -209,34 +209,68 @@ async function useMongoAuthState(targetSessionId) {
                 throw new Error('Temporary credentials were not saved.');
             }
 
-            // Unique IDs are inserted, never used to replace another user's session.
-            await authCollection.insertOne({
-                _id: targetSessionId,
-                creds: sessionDocument.creds,
-                createdAt: new Date(),
-                updatedAt: new Date()
-            });
+            let targetInserted = false;
 
-            if (pendingKeys.length) {
-                await keysCollection.insertMany(
-                    pendingKeys.map(({ _id, ...doc }) => ({
-                        ...doc,
-                        sessionId: targetSessionId
-                    }))
+            try {
+                // Never replace an existing customer's session.
+                await authCollection.insertOne({
+                    _id: targetSessionId,
+                    creds: sessionDocument.creds,
+                    createdAt: new Date(),
+                    updatedAt: new Date()
+                });
+
+                targetInserted = true;
+
+                if (pendingKeys.length) {
+                    await keysCollection.insertMany(
+                        pendingKeys.map(({ _id, ...doc }) => ({
+                            ...doc,
+                            sessionId: targetSessionId
+                        })),
+                        { ordered: true }
+                    );
+                }
+
+                // Remove temporary records only after the new session
+                // and all its encryption keys have been copied.
+                await keysCollection.deleteMany({
+                    sessionId: stagingId
+                });
+
+                await authCollection.deleteOne({
+                    _id: stagingId
+                });
+
+                promoted = true;
+
+                console.log(
+                    '[PAIR] Unique session saved:',
+                    targetSessionId
                 );
+
+            } catch (error) {
+                // Roll back only the target record created by this attempt.
+                // Never delete a pre-existing customer's session.
+                if (targetInserted) {
+                    try {
+                        await keysCollection.deleteMany({
+                            sessionId: targetSessionId
+                        });
+
+                        await authCollection.deleteOne({
+                            _id: targetSessionId
+                        });
+                    } catch (rollbackError) {
+                        console.error(
+                            '[PAIR PROMOTION ROLLBACK]',
+                            rollbackError.message
+                        );
+                    }
+                }
+
+                throw error;
             }
-
-            await keysCollection.deleteMany({
-                sessionId: stagingId
-            });
-
-            await authCollection.deleteOne({
-                _id: stagingId
-            });
-
-            promoted = true;
-
-            console.log('[PAIR] Unique session saved:', targetSessionId);
         }
 
         async function discard() {
@@ -276,7 +310,10 @@ async function useMongoAuthState(targetSessionId) {
             flush,
             promote,
             discard,
-            close
+            close,
+            get isPromoted() {
+                return promoted;
+            }
         };
 
     } catch (error) {
