@@ -1,4 +1,3 @@
-
 'use strict';
 
 const express = require('express');
@@ -8,8 +7,15 @@ const { createSession } = require('./session-flow');
 const router = express.Router();
 
 router.get('/', async (req, res) => {
-    let session;
-    let timeout;
+    let session = null;
+    let timeout = null;
+    let codeDelivered = false;
+
+    res.set({
+        'Cache-Control': 'no-store, no-cache, must-revalidate, proxy-revalidate',
+        'Pragma': 'no-cache',
+        'Expires': '0'
+    });
 
     try {
         const number = String(req.query.number || '')
@@ -25,38 +31,38 @@ router.get('/', async (req, res) => {
 
         session = await createSession();
 
-        await delay(3000);
-
-        const codePromise = session.socket.requestPairingCode(number);
-
-        const timeoutPromise = new Promise((_, reject) => {
-            timeout = setTimeout(() => {
-                reject(new Error(
-                    'Pairing code request timed out. Please try again.'
-                ));
-            }, 30000);
-        });
+        // Allow the Baileys socket to initialize before requesting
+        // the genuine WhatsApp pairing code.
+        await delay(2000);
 
         const code = await Promise.race([
-            codePromise,
-            timeoutPromise
+            session.socket.requestPairingCode(number),
+            new Promise((_, reject) => {
+                timeout = setTimeout(() => {
+                    reject(new Error(
+                        'WhatsApp pairing-code request timed out. Please try again.'
+                    ));
+                }, 30000);
+            })
         ]);
 
-        clearTimeout(timeout);
-        timeout = null;
-
-        if (!code) {
-            throw new Error(
-                'WhatsApp did not return a pairing code.'
-            );
+        if (timeout) {
+            clearTimeout(timeout);
+            timeout = null;
         }
 
-        res.set({
-            'Cache-Control': 'no-store, no-cache, must-revalidate',
-            'Pragma': 'no-cache'
-        });
+        if (!code) {
+            throw new Error('WhatsApp did not return a pairing code.');
+        }
 
-        console.log('[PAIR] Pairing code generated successfully');
+        if (res.destroyed || res.headersSent) {
+            await session.release();
+            return;
+        }
+
+        codeDelivered = true;
+
+        console.log('[PAIR] WhatsApp pairing code generated');
 
         return res.status(200).json({
             success: true,
@@ -64,7 +70,10 @@ router.get('/', async (req, res) => {
         });
 
     } catch (error) {
-        if (timeout) clearTimeout(timeout);
+        if (timeout) {
+            clearTimeout(timeout);
+            timeout = null;
+        }
 
         console.error('[PAIR CODE ERROR]', error.message);
 
@@ -72,15 +81,23 @@ router.get('/', async (req, res) => {
             await session.release();
         }
 
-        if (!res.headersSent) {
-            const conflict = /already running/i.test(error.message);
-
-            return res.status(conflict ? 409 : 500).json({
+        if (!res.headersSent && !res.destroyed) {
+            return res.status(500).json({
                 success: false,
                 code: null,
                 error: error.message || 'Pairing service unavailable.'
             });
         }
+    }
+
+    if (session) {
+        res.on('close', () => {
+            if (!codeDelivered && !res.writableEnded) {
+                session.release().catch(error => {
+                    console.error('[PAIR RELEASE ERROR]', error.message);
+                });
+            }
+        });
     }
 });
 
