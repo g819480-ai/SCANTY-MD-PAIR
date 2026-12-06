@@ -8,7 +8,8 @@ const pino = require('pino');
 const {
     default: makeWASocket,
     Browsers,
-    makeCacheableSignalKeyStore
+    makeCacheableSignalKeyStore,
+    fetchLatestWaWebVersion
 } = require('@whiskeysockets/baileys');
 
 const { useMongoAuthState } = require('./mongo-auth');
@@ -136,6 +137,28 @@ async function createSession() {
     }
 
     try {
+        // Resolve the current WhatsApp Web client version.
+        const waVersionResult = await fetchLatestWaWebVersion({});
+
+        if (
+            !waVersionResult ||
+            waVersionResult.isLatest !== true ||
+            !Array.isArray(waVersionResult.version) ||
+            waVersionResult.version.length !== 3
+        ) {
+            throw new Error(
+                'Unable to retrieve the current WhatsApp Web version. ' +
+                (waVersionResult?.error?.message || 'Version lookup failed.')
+            );
+        }
+
+        const waVersion = waVersionResult.version;
+
+        console.log(
+            '[PAIR] Using WhatsApp Web version:',
+            waVersion.join('.')
+        );
+
         session.auth = await useMongoAuthState(sessionId);
 
         const logger = pino({
@@ -143,6 +166,8 @@ async function createSession() {
         });
 
         session.socket = makeWASocket({
+            version: waVersion,
+
             auth: {
                 creds: session.auth.state.creds,
                 keys: makeCacheableSignalKeyStore(
@@ -183,15 +208,18 @@ async function createSession() {
         session.socket.ev.on(
             'connection.update',
             update => {
-                const disconnectError = update.lastDisconnect?.error;
+                const disconnectError =
+                    update.lastDisconnect?.error;
 
-console.log('[PAIR SOCKET UPDATE]', {
-    connection: update.connection || null,
-    qrReceived: Boolean(update.qr),
-    disconnectMessage: disconnectError?.message || null,
-    disconnectStatusCode:
-        disconnectError?.output?.statusCode || null
-});
+                console.log('[PAIR SOCKET UPDATE]', {
+                    connection: update.connection || null,
+                    qrReceived: Boolean(update.qr),
+                    disconnectMessage:
+                        disconnectError?.message || null,
+                    disconnectStatusCode:
+                        disconnectError?.output?.statusCode || null
+                });
+
                 if (update.qr) {
                     session.latestQR = update.qr;
                     events.emit('qr', update.qr);
@@ -253,7 +281,6 @@ console.log('[PAIR SOCKET UPDATE]', {
                             error.message
                         );
 
-                        // Never delete credentials after promotion.
                         await cleanup(
                             !session.auth?.isPromoted
                         );
