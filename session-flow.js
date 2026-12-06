@@ -2,7 +2,9 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const { EventEmitter } = require('node:events');
 const pino = require('pino');
+
 const {
     default: makeWASocket,
     Browsers,
@@ -11,34 +13,80 @@ const {
 
 const { useMongoAuthState } = require('./mongo-auth');
 
-let activeSession = null;
 const SESSION_TIMEOUT = 3 * 60 * 1000;
+const activeSessions = new Map();
 
 function generateSessionId() {
-    return 'SCANTY-MD~' + crypto.randomBytes(36).toString('base64url');
+    return 'SCANTY-MD~' +
+        crypto.randomBytes(36).toString('base64url');
 }
 
 async function createSession() {
-    if (activeSession) {
-        throw new Error(
-            'Another pairing session is already running. Please wait or refresh after it expires.'
-        );
-    }
-
     const sessionId = generateSessionId();
+    const events = new EventEmitter();
 
     const session = {
+        sessionId,
         socket: null,
         auth: null,
         state: 'starting',
+        latestQR: null,
+        cleanupPromise: null,
         timer: null,
-        cleanupPromise: null
+        events
     };
 
-    activeSession = session;
+    activeSessions.set(sessionId, session);
+
+    function waitForQR(timeoutMs = 60000) {
+        if (session.latestQR) {
+            return Promise.resolve(session.latestQR);
+        }
+
+        if (session.state === 'closed') {
+            return Promise.reject(
+                new Error('Pairing session has closed.')
+            );
+        }
+
+        return new Promise((resolve, reject) => {
+            let timer;
+
+            const finish = (error, value) => {
+                clearTimeout(timer);
+                events.removeListener('qr', onQR);
+                events.removeListener('closed', onClosed);
+
+                if (error) reject(error);
+                else resolve(value);
+            };
+
+            const onQR = qr => finish(null, qr);
+
+            const onClosed = () => finish(
+                new Error('WhatsApp disconnected before QR generation.')
+            );
+
+            events.once('qr', onQR);
+            events.once('closed', onClosed);
+
+            timer = setTimeout(() => {
+                finish(
+                    new Error('Timed out waiting for WhatsApp QR generation.')
+                );
+            }, timeoutMs);
+
+            if (session.latestQR) {
+                onQR(session.latestQR);
+            }
+        });
+    }
 
     async function cleanup(discard = true) {
-        if (session.cleanupPromise) return session.cleanupPromise;
+        if (session.cleanupPromise) {
+            return session.cleanupPromise;
+        }
+
         if (session.state === 'closed') return;
 
         session.state = 'closing';
@@ -59,21 +107,28 @@ async function createSession() {
                 if (session.auth) {
                     if (discard) {
                         await session.auth.discard();
-                        await session.auth.close({ flush: false });
+                        await session.auth.close({
+                            flush: false
+                        });
                     } else {
                         await session.auth.close();
                     }
                 }
             } catch (error) {
-                console.error('[PAIR CLEANUP]', error.message);
+                console.error(
+                    '[PAIR CLEANUP]',
+                    error.message
+                );
             } finally {
                 session.state = 'closed';
+                events.emit('closed');
 
-                if (activeSession === session) {
-                    activeSession = null;
-                }
+                activeSessions.delete(sessionId);
 
-                console.log('SCANTY MD pairing session released');
+                console.log(
+                    '[PAIR] Session released:',
+                    sessionId
+                );
             }
         })();
 
@@ -83,7 +138,9 @@ async function createSession() {
     try {
         session.auth = await useMongoAuthState(sessionId);
 
-        const logger = pino({ level: 'silent' });
+        const logger = pino({
+            level: 'silent'
+        });
 
         session.socket = makeWASocket({
             auth: {
@@ -93,10 +150,16 @@ async function createSession() {
                     logger
                 )
             },
+
             logger,
+
             printQRInTerminal: false,
+
             browser: Browsers.macOS('Desktop'),
-            syncFullHistory: false
+
+            syncFullHistory: false,
+
+            markOnlineOnConnect: false
         });
 
         session.socket.ev.on(
@@ -107,66 +170,95 @@ async function createSession() {
         session.state = 'waiting';
 
         session.timer = setTimeout(() => {
-            console.log('SCANTY MD pairing session expired');
+            console.log(
+                '[PAIR] Session expired:',
+                sessionId
+            );
+
             cleanup(true);
         }, SESSION_TIMEOUT);
 
         session.timer.unref?.();
 
-        session.socket.ev.on('connection.update', update => {
-            if (
-                update.connection !== 'open' ||
-                session.state !== 'waiting'
-            ) {
-                return;
-            }
+        session.socket.ev.on(
+            'connection.update',
+            update => {
+                if (update.qr) {
+                    session.latestQR = update.qr;
+                    events.emit('qr', update.qr);
+                }
 
-            session.state = 'connected';
+                events.emit('update', update);
 
-            console.log('SCANTY MD BOT pairing completed');
+                if (update.connection === 'close') {
+                    events.emit('disconnected', update);
+                }
 
-            (async () => {
-                try {
-                    await new Promise(resolve =>
-                        setTimeout(resolve, 3000)
-                    );
+                if (
+                    update.connection !== 'open' ||
+                    session.state !== 'waiting'
+                ) {
+                    return;
+                }
 
-                    await session.auth.promote();
+                session.state = 'connected';
 
-                    const jid = session.socket.user?.id;
+                console.log(
+                    '[PAIR] WhatsApp connected:',
+                    sessionId
+                );
 
-                    if (!jid) {
-                        throw new Error(
-                            'Connected WhatsApp identity is unavailable.'
+                (async () => {
+                    try {
+                        await session.auth.flush();
+
+                        await session.auth.promote();
+
+                        const jid = session.socket.user?.id;
+
+                        if (!jid) {
+                            throw new Error(
+                                'Connected WhatsApp identity is unavailable.'
+                            );
+                        }
+
+                        await session.socket.sendMessage(jid, {
+                            text:
+                                '*SCANTY MD BOT — CONNECTION VERIFIED*\n\n' +
+                                'Your WhatsApp account has been linked successfully.\n\n' +
+                                '*Your SCANTY MD Session ID:*\n' +
+                                sessionId +
+                                '\n\n' +
+                                'Copy this Session ID and paste it into SCANTY HOST when deploying Mizuki. Keep it private.'
+                        });
+
+                        await new Promise(resolve =>
+                            setTimeout(resolve, 1500)
+                        );
+
+                        await cleanup(false);
+
+                    } catch (error) {
+                        console.error(
+                            '[PAIR FINISH]',
+                            error.message
+                        );
+
+                        // Never delete credentials after promotion.
+                        await cleanup(
+                            !session.auth?.isPromoted
                         );
                     }
-
-                    await session.socket.sendMessage(jid, {
-                        text:
-                            '*SCANTY MD BOT — CONNECTION VERIFIED*\n\n' +
-                            'Your WhatsApp account has been linked successfully.\n\n' +
-                            '*Your SCANTY MD Session ID:*\n' +
-                            sessionId +
-                            '\n\nCopy this Session ID and paste it into SCANTY HOST when deploying Mizuki. Keep it private.'
-                    });
-
-                    await new Promise(resolve =>
-                        setTimeout(resolve, 1500)
-                    );
-
-                    await cleanup(false);
-
-                } catch (error) {
-                    console.error('[PAIR FINISH]', error.message);
-                    await cleanup(true);
-                }
-            })();
-        });
+                })();
+            }
+        );
 
         return {
             socket: session.socket,
             sessionId,
-            release: async () => cleanup(true)
+            waitForQR,
+            events,
+            release: () => cleanup(true)
         };
 
     } catch (error) {
@@ -175,4 +267,6 @@ async function createSession() {
     }
 }
 
-module.exports = { createSession };
+module.exports = {
+    createSession
+};
