@@ -9,12 +9,15 @@ const router = express.Router();
 
 router.get('/', async (req, res) => {
     let session;
+    let timeout;
 
     try {
-        const number = String(req.query.number || '').replace(/\D/g, '');
+        const number = String(req.query.number || '')
+            .replace(/\D/g, '');
 
         if (!/^\d{8,15}$/.test(number)) {
             return res.status(400).json({
+                success: false,
                 code: null,
                 error: 'Enter a valid phone number with country code.'
             });
@@ -22,19 +25,47 @@ router.get('/', async (req, res) => {
 
         session = await createSession();
 
-        await delay(1500);
+        await delay(3000);
 
-        const code = await session.socket.requestPairingCode(number);
+        const codePromise = session.socket.requestPairingCode(number);
+
+        const timeoutPromise = new Promise((_, reject) => {
+            timeout = setTimeout(() => {
+                reject(new Error(
+                    'Pairing code request timed out. Please try again.'
+                ));
+            }, 30000);
+        });
+
+        const code = await Promise.race([
+            codePromise,
+            timeoutPromise
+        ]);
+
+        clearTimeout(timeout);
+        timeout = null;
 
         if (!code) {
-            throw new Error('WhatsApp did not generate a pairing code.');
+            throw new Error(
+                'WhatsApp did not return a pairing code.'
+            );
         }
 
-        console.log('SCANTY MD BOT pairing code generated');
+        res.set({
+            'Cache-Control': 'no-store, no-cache, must-revalidate',
+            'Pragma': 'no-cache'
+        });
 
-        return res.json({ code });
+        console.log('[PAIR] Pairing code generated successfully');
+
+        return res.status(200).json({
+            success: true,
+            code: String(code)
+        });
 
     } catch (error) {
+        if (timeout) clearTimeout(timeout);
+
         console.error('[PAIR CODE ERROR]', error.message);
 
         if (session) {
@@ -42,9 +73,12 @@ router.get('/', async (req, res) => {
         }
 
         if (!res.headersSent) {
-            return res.status(500).json({
+            const conflict = /already running/i.test(error.message);
+
+            return res.status(conflict ? 409 : 500).json({
+                success: false,
                 code: null,
-                error: error.message || 'Pairing service unavailable'
+                error: error.message || 'Pairing service unavailable.'
             });
         }
     }
